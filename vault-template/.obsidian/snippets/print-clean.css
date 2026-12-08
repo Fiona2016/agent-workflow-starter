@@ -155,6 +155,18 @@
     page-break-inside: avoid;
   }
 
+  /* mermaid 图缩放到一页之内，配合上面的 break-inside: avoid 就不会被分页切开。
+     原因：Obsidian 初始化 mermaid 时写死 flowchart.useMaxWidth=false，
+     SVG 带固定像素宽高；超过一页高的图会被 Chromium 按页硬切，
+     超过页宽的图会被裁掉右侧。width/height 强制 auto 后由 max-* 按比例约束。
+     9in 按 Letter/A4 竖版减去标题与边距估算；横版导出时改成 6.5in。 */
+  .markdown-preview-view .mermaid svg, .markdown-rendered .mermaid svg {
+    width: auto !important;
+    height: auto !important;
+    max-width: 100% !important;
+    max-height: 9in !important;
+  }
+
   /* 打印时统一为浅色，避免误用暗色主题导出成黑底 */
   .markdown-preview-view, .markdown-rendered {
     background: #fff !important;
