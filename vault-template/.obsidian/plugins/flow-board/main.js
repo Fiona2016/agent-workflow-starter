@@ -50,17 +50,34 @@ function extractPrs(source) {
   const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(source)?.[1] || '';
   const prField = /^pr:\s*(.+)$/m.exec(frontmatter)?.[1] || '';
   const section = source.split(/^## 关联 PR\s*$/m)[1]?.split(/^## /m)[0] || '';
-  const urls = [];
+  const prs = [];
   const seen = new Set();
-  for (const text of [prField, section]) {
-    for (const match of text.matchAll(/https:\/\/github\.com\/([^\s/)]+)\/([^\s/)]+)\/pull\/(\d+)/g)) {
+  // Each line of 「关联 PR」 describes one PR: its target branch is written as `→main` / `→ dev`
+  // (in its own column, inside the link text, or after the state) and its state as a bare word.
+  for (const line of `${prField}\n${section}`.split('\n')) {
+    for (const match of line.matchAll(/https:\/\/github\.com\/([^\s/)]+)\/([^\s/)]+)\/pull\/(\d+)/g)) {
       const url = match[0];
       if (seen.has(url)) continue;
       seen.add(url);
-      urls.push({ url, repo: match[2], number: match[3] });
+      const base = /→\s*([\w./-]+)/.exec(line)?.[1] || '';
+      const state = /·\s*(draft|open|merged|closed)(?![\w-])/.exec(line.replace(/\[[^\]]*\]\([^)]*\)/g, ''))?.[1] || '';
+      prs.push({ url, repo: match[2], number: match[3], base, state });
     }
   }
-  return urls;
+  // →main PRs are what ships; keep them first so every view leads with them.
+  return [...prs.filter(pr => pr.base === 'main'), ...prs.filter(pr => pr.base !== 'main')];
+}
+
+// Splits PRs into what the detail panel shows up front and what it folds away.
+// Until a →main PR exists, nothing is folded: the dev-stage PRs are the progress worth seeing.
+function splitPrs(prs) {
+  const main = prs.filter(pr => pr.base === 'main');
+  if (!main.length) return { primary: prs, rest: [] };
+  return { primary: main, rest: prs.filter(pr => pr.base !== 'main') };
+}
+
+function prLabel(pr) {
+  return `${pr.repo} #${pr.number}${pr.state ? ` · ${pr.state}` : ''} ↗`;
 }
 
 function extractReports(source) {
@@ -154,6 +171,102 @@ function taskSource({ title, repo, kind, goal, criteria, date }) {
   return `---\ntype: ${kind}\nrepo: ${repo ? JSON.stringify(repo) : ''}\nstatus: backlog\nparent:\nblocked_by:\nbranch:\npr:\ncreated: ${date}\nstage:\ndesign:\nreports: []\n---\n\n# ${title}\n\n## 现状\n刚立卡，未开工\n\n## 背景\n\n## 目标\n${goal.trim()}\n\n## 验收标准\n${items}\n\n## 执行记录\n\n### ${date} · 手动立卡\n- 从工作看板创建。\n`;
 }
 
+const WONTDO_PREFIX = '不做：';
+
+function prependLog(source, heading, body) {
+  const entry = `### ${heading}\n${body.trim()}\n`;
+  const lines = source.split('\n');
+  const start = lines.findIndex(line => /^## 执行记录\s*$/.test(line));
+  if (start < 0) return `${source.replace(/\n*$/, '')}\n\n## 执行记录\n\n${entry}`;
+  let at = start + 1;
+  while (at < lines.length && (/^<!--.*-->\s*$/.test(lines[at]) || !lines[at].trim())) at++;
+  lines.splice(at, 0, ...entry.split('\n'));
+  return lines.join('\n');
+}
+
+function markWontdo(source, { reason, restart, heading }) {
+  const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(source);
+  if (!front || !/^status:.*$/m.test(front[1])) throw new Error('任务卡缺少 status 字段');
+  const fields = front[1].split(/\r?\n/).filter(line => !/^resolution:/.test(line))
+    .flatMap(line => /^status:/.test(line) ? ['status: done', 'resolution: wontdo'] : [line]);
+  let next = `---\n${fields.join('\n')}\n---${source.slice(front[0].length)}`;
+  const phrase = `${WONTDO_PREFIX}${reason}`;
+  const status = [phrase, ...(restart ? [`重启条件：${restart}`] : [])];
+  const lines = next.split('\n');
+  const start = lines.findIndex(line => /^## 现状\s*$/.test(line));
+  let previous = '';
+  if (start < 0) {
+    const title = lines.findIndex(line => /^# /.test(line));
+    lines.splice(title < 0 ? lines.length : title + 1, 0, '', '## 现状', ...status);
+  } else {
+    let end = start + 1;
+    while (end < lines.length && !/^## /.test(lines[end])) end++;
+    const body = lines.slice(start + 1, end);
+    previous = body.find(line => line.trim() && !/^<!--/.test(line))?.trim() || '';
+    lines.splice(start + 1, end - start - 1, ...body.filter(line => /^<!--/.test(line)), ...status, '');
+  }
+  next = lines.join('\n');
+  const log = [`- 评估后不做：${reason}`, ...(restart ? [`- 重启条件：${restart}`] : []), ...(previous ? [`- 原现状：${previous}`] : [])];
+  return { source: prependLog(next, heading, log.join('\n')), phrase };
+}
+
+function setRowPhrase(source, basename, phrase) {
+  const lines = source.split('\n');
+  const matches = lines.flatMap((line, index) => {
+    const link = /\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/.exec(line);
+    return /^- \[[ x]\] /.test(line) && link && link[1].split('/').pop() === basename ? [index] : [];
+  });
+  if (matches.length !== 1) throw new Error(matches.length ? `看板中存在重复任务卡：${basename}` : `看板中找不到任务卡：${basename}`);
+  const line = lines[matches[0]];
+  const link = /\[\[[^\]]+\]\]/.exec(line);
+  const head = line.slice(0, link.index + link[0].length);
+  const okr = /\s*｜.*$/.exec(line.slice(head.length))?.[0] || '';
+  const row = `${head} · ${phrase}${okr}`;
+  if (row.length > 120) throw new Error(`看板行 ${row.length} 字，超过 120，请缩短原因`);
+  lines[matches[0]] = row;
+  return lines.join('\n');
+}
+
+class FormModal extends Modal {
+  constructor(app, { title, hint, fields, submitText, onSubmit }) {
+    super(app);
+    Object.assign(this, { title, hint, fields, submitText, onSubmit });
+  }
+
+  onOpen() {
+    this.contentEl.empty();
+    this.contentEl.addClass('flow-board-create-modal');
+    this.contentEl.createEl('h2', { text: this.title });
+    if (this.hint) this.contentEl.createDiv({ cls: 'flow-board-form-hint', text: this.hint });
+    const form = this.contentEl.createEl('form');
+    const inputs = {};
+    for (const { name, label, tag = 'input', attr = {} } of this.fields) {
+      const wrapper = form.createEl('label', { cls: 'flow-board-form-field' });
+      wrapper.createSpan({ text: label });
+      inputs[name] = wrapper.createEl(tag, { attr: tag === 'input' ? { type: 'text', ...attr } : attr });
+    }
+    const actions = form.createDiv({ cls: 'flow-board-form-actions' });
+    actions.createEl('button', { text: '取消', attr: { type: 'button' } }).addEventListener('click', () => this.close());
+    const submit = actions.createEl('button', { cls: 'mod-cta', text: this.submitText, attr: { type: 'submit' } });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const values = Object.fromEntries(Object.entries(inputs).map(([name, input]) => [name, input.value.trim()]));
+      if (this.fields.some(field => field.attr?.required && !values[field.name])) return;
+      submit.disabled = true;
+      try {
+        await this.onSubmit(values);
+        this.close();
+      } catch (error) {
+        new Notice(`保存失败：${error.message}`);
+        submit.disabled = false;
+      }
+    });
+    Object.values(inputs)[0]?.focus();
+  }
+
+  onClose() { this.contentEl.empty(); }
+}
+
 class NewCardModal extends Modal {
   constructor(app, onCreate) {
     super(app);
@@ -172,7 +285,7 @@ class NewCardModal extends Modal {
       return wrapper.createEl(tag, { attr: attributes });
     };
     const title = field('标题', 'input', { type: 'text', maxlength: '40', placeholder: '任务要完成什么？', required: 'true' });
-    const repo = field('仓库（可选）', 'input', { type: 'text', placeholder: '例如 duty/fc-foundation-app' });
+    const repo = field('仓库（可选）', 'input', { type: 'text', placeholder: '例如 acme/web-app' });
     const options = form.createDiv({ cls: 'flow-board-form-options' });
     const selectField = (label, values) => {
       const wrapper = options.createEl('label', { cls: 'flow-board-form-field' });
@@ -462,6 +575,43 @@ class FlowBoardView extends ItemView {
     }
   }
 
+  async addNote(detail, text) {
+    await this.app.vault.process(detail.file, current => prependLog(current, `${new Date().toLocaleDateString('sv-SE')} · 备注（我）`, text));
+    await this.refresh();
+    new Notice('备注已写入执行记录');
+  }
+
+  async markWontdo(card, { reason, restart }) {
+    const board = this.app.vault.getAbstractFileByPath(BOARD_PATH);
+    const detail = this.details.get(card.basename);
+    if (!board || !detail) throw new Error('找不到看板或任务笔记');
+    const heading = `${new Date().toLocaleDateString('sv-SE')} · 评估后不做（我）`;
+    const original = await this.app.vault.read(detail.file);
+    const { source, phrase } = markWontdo(original, { reason, restart, heading });
+    const boardSource = await this.app.vault.read(board);
+    const moved = moveBoardRow(setRowPhrase(boardSource, card.basename, phrase), card.basename, 'done');
+    this.movingCard = true;
+    try {
+      await this.app.vault.process(detail.file, current => {
+        if (current !== original) throw new Error('任务笔记已被修改，请重试');
+        return source;
+      });
+      try {
+        await this.app.vault.process(board, current => {
+          if (current !== boardSource) throw new Error('看板已被修改，请重试');
+          return moved;
+        });
+      } catch (error) {
+        await this.app.vault.process(detail.file, current => current === source ? original : current);
+        throw error;
+      }
+    } finally {
+      this.movingCard = false;
+    }
+    await this.refresh();
+    new Notice('已标为不做并移到 Done');
+  }
+
   clearDropTarget() {
     this.boardEl?.querySelectorAll('.is-drag-over, .drop-before, .drop-after')
       .forEach(element => element.removeClass('is-drag-over', 'drop-before', 'drop-after'));
@@ -536,6 +686,7 @@ class FlowBoardView extends ItemView {
     const top = el.createDiv({ cls: 'flow-board-card-top' });
     if (card.priority !== null) top.createSpan({ cls: `flow-board-priority flow-board-priority-${card.priority}`, text: `P${card.priority}` });
     if (card.needsDecision) top.createSpan({ cls: 'flow-board-decision', text: '待决策' });
+    if (/^resolution:\s*wontdo\s*$/m.test(this.details.get(card.basename)?.source || '')) top.createSpan({ cls: 'flow-board-wontdo', text: '不做' });
     if (card.okr) top.createSpan({ cls: 'flow-board-okr', text: `OKR ${card.okr}` });
     const prs = this.details.get(card.basename)?.prs || [];
     if (prs.length) {
@@ -639,10 +790,36 @@ class FlowBoardView extends ItemView {
     });
     const addReport = actions.createEl('button', { text: '＋ 关联报告' });
     addReport.addEventListener('click', () => new ReportPickerModal(this.app, file => this.linkReport(detail.file, file)).open());
+    const note = actions.createEl('button', { text: '✎ 写备注' });
+    note.addEventListener('click', () => new FormModal(this.app, {
+      title: '写备注', hint: '追加到执行记录最上面，不改现状与看板。', submitText: '保存备注',
+      fields: [{ name: 'text', label: '备注', tag: 'textarea', attr: { rows: '5', required: 'true', placeholder: '支持 Markdown，可多行' } }],
+      onSubmit: ({ text }) => this.addNote(detail, text),
+    }).open());
+    if (!/^resolution:\s*wontdo\s*$/m.test(detail.source) && card) {
+      const wontdo = actions.createEl('button', { text: '评估后不做' });
+      wontdo.addEventListener('click', () => new FormModal(this.app, {
+        title: '评估后不做', hint: '卡片标为 resolution: wontdo，现状与看板行改为「不做：原因」，移到 Done；周复盘照常计为产出。', submitText: '标为不做',
+        fields: [
+          { name: 'reason', label: '原因（一句话）', attr: { maxlength: '37', required: 'true', placeholder: '例如：自定义看板能力不够，改用现成工具' } },
+          { name: 'restart', label: '重启条件（可选）', attr: { placeholder: '什么情况下值得重新评估' } },
+        ],
+        onSubmit: values => this.markWontdo(card, values),
+      }).open());
+    }
     if (detail.prs.length) {
       const prs = scroll.createDiv({ cls: 'flow-board-detail-prs' });
-      prs.createDiv({ cls: 'flow-board-detail-label', text: `关联 PR · ${detail.prs.length}` });
-      for (const pr of detail.prs) prs.createEl('a', { text: `${pr.repo} #${pr.number} ↗`, href: pr.url, attr: { target: '_blank', rel: 'noopener noreferrer' } });
+      const { primary, rest } = splitPrs(detail.prs);
+      prs.createDiv({ cls: 'flow-board-detail-label', text: rest.length ? `关联 PR · →main ${primary.length}` : `关联 PR · ${primary.length}` });
+      const addLink = (parent, pr) => parent.createEl('a', { cls: pr.state ? `is-${pr.state}` : '', text: prLabel(pr), href: pr.url, attr: { target: '_blank', rel: 'noopener noreferrer' } });
+      for (const pr of primary) addLink(prs, pr);
+      if (rest.length) {
+        const fold = prs.createEl('details', { cls: 'flow-board-detail-prs-rest' });
+        const kinds = [...new Set(rest.map(pr => (pr.state === 'closed' ? '已关闭' : pr.base ? `→${pr.base}` : '未标分支')))];
+        fold.createEl('summary', { text: `其他 ${rest.length} 个（${kinds.join(' / ')}）` });
+        const list = fold.createDiv({ cls: 'flow-board-detail-prs-rest-list' });
+        for (const pr of rest) addLink(list, pr);
+      }
     }
     if (detail.reports.length) {
       const reports = scroll.createDiv({ cls: 'flow-board-detail-reports' });
@@ -726,9 +903,13 @@ module.exports = class FlowBoardPlugin extends Plugin {
 
 module.exports.parseBoard = parseBoard;
 module.exports.extractPrs = extractPrs;
+module.exports.splitPrs = splitPrs;
 module.exports.extractReports = extractReports;
 module.exports.taskBasename = taskBasename;
 module.exports.boardRow = boardRow;
 module.exports.insertBacklogRow = insertBacklogRow;
 module.exports.moveBoardRow = moveBoardRow;
 module.exports.taskSource = taskSource;
+module.exports.prependLog = prependLog;
+module.exports.markWontdo = markWontdo;
+module.exports.setRowPhrase = setRowPhrase;

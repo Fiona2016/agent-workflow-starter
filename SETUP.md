@@ -28,7 +28,7 @@ cd ~/workspace/vault && git init && git add -A && git commit -m "init vault"
 ./agent-workflow-starter/bin/sync-skills.sh
 ```
 
-装的是 `/card` `/today` `/done` `/note` `/comments` 五个，claude / codex / kimi 三侧同源（目录不存在的会自动建，没装的 CLI 忽略即可）。
+装的是 `/card` `/memo` `/today` `/done` `/note` `/week` `/comments` 七个，claude / codex / kimi 三侧同源（目录不存在的会自动建，没装的 CLI 忽略即可）。
 
 ### 3. 接看板协议
 
@@ -81,6 +81,22 @@ grep -rl 'workspace/vault' agent-workflow-starter/ | xargs sed -i '' 's#~/worksp
 
 1. 新开一个 claude 会话，输入 `/today` —— 应读到你的空看板并给出简报；
 2. 随口聊出一件待办，说「立卡」—— `/card` 应落一张任务卡进看板，Obsidian 里能看到；
-3. 承接后干完说「收工」—— `/done` 应回写执行记录并把卡移到「👀 待我审」。
+3. 承接后干完说「收工」—— `/done` 应改写卡的「现状」、追加执行记录、重写看板行并把卡移到「👀 待我审」；
+4. 说「记一下：下周五看一眼发布结果」—— `/memo` 应把它按日期写进 `plans/提醒.md`，下周五的 `/today` 会提醒你。
+
+### 7. 从旧版升级
+
+旧 vault 不用重建，补上几个新文件即可：
+
+```bash
+cd agent-workflow-starter/vault-template
+cp -n plans/提醒.md plans/搁置清单.md ~/workspace/vault/plans/
+cp -n inbox/待分拣.md ~/workspace/vault/inbox/
+cp -n reports/index.md ~/workspace/vault/reports/ && mkdir -p ~/workspace/vault/reports/index ~/workspace/vault/notes
+cp plans/tasks/_template.md ~/workspace/vault/plans/tasks/
+cp -R .obsidian/plugins/flow-board/ ~/workspace/vault/.obsidian/plugins/flow-board/
+```
+
+再把 `AGENTS-snippet.md` 的新版替换掉全局指令里的旧看板协议（不要重复 append）。旧卡不用一次改完：下次 `/done` 收工时会补上「现状」节并把看板行改成新格式；`reports:` 里的纯路径可以留着，新写的用双链。
 
 跑通即安装完成。日常怎么用见 [README.md](README.md)。
